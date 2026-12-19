@@ -552,7 +552,14 @@
       }
     });
 
-    peer.on("error", () => {
+    peer.on("error", (err) => {
+      if (err && err.type === "peer-unavailable") return;
+      if (err && err.type === "unavailable-id") {
+        connState = "online";
+        $("connStatus").textContent = t(connState);
+        return;
+      }
+      console.error("PeerJS error:", err);
       connState = "reconnecting";
       $("connStatus").textContent = t(connState);
     });
@@ -913,3 +920,4 @@
 
   boot();
 })();
+
