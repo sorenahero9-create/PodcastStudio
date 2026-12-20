@@ -100,9 +100,13 @@
   let connState = "connecting";
   let currentUser = null;
   let peer = null;
+  let peerRetryTimer = null;
+  let heartbeatTimer = null;
   let dataConns = {};
+  let connectingPeers = new Set();
   let mediaConns = {};
   let remoteStreams = {};
+  let mixedStreamIds = new Set();
   let onlinePeers = new Set();
   let inCallPeers = new Set();
 
@@ -262,8 +266,28 @@
     const list = loadMessages();
     if (list.some((m) => m.id === msg.id)) return false;
     list.push(msg);
+    list.sort((a, b) => a.time - b.time);
     localStorage.setItem(CHAT_KEY, JSON.stringify(list.slice(-300)));
     return true;
+  }
+
+  function mergeHistory(messages) {
+    if (!Array.isArray(messages) || !messages.length) return;
+    const list = loadMessages();
+    const seen = new Set(list.map((m) => m.id));
+    let added = false;
+    for (const m of messages) {
+      if (m && m.id && !seen.has(m.id)) {
+        list.push(m);
+        seen.add(m.id);
+        added = true;
+      }
+    }
+    if (added) {
+      list.sort((a, b) => a.time - b.time);
+      localStorage.setItem(CHAT_KEY, JSON.stringify(list.slice(-300)));
+      renderMessages();
+    }
   }
 
   function renderMessages() {
@@ -318,7 +342,11 @@
 
   function broadcastData(payload) {
     Object.values(dataConns).forEach((conn) => {
-      if (conn && conn.open) conn.send(payload);
+      if (conn && conn.open) {
+        try {
+          conn.send(payload);
+        } catch {}
+      }
     });
   }
 
@@ -464,23 +492,80 @@
     }
   }
 
+  function updateCallBanner() {
+    const othersInCall = [...inCallPeers].some((uid) => uid !== currentUser.id);
+    if (othersInCall && !inCall) {
+      $("incomingCallBanner").classList.remove("hidden");
+    } else {
+      $("incomingCallBanner").classList.add("hidden");
+    }
+  }
+
+  function ensureCallWithPeer(remoteUid) {
+    if (!inCall || !localStream || !peer || peer.destroyed || peer.disconnected) return;
+    if (remoteUid === currentUser.id) return;
+    if (mediaConns[remoteUid] && mediaConns[remoteUid].open) return;
+    if (currentUser.id < remoteUid) {
+      try {
+        const call = peer.call(peerIdFor(remoteUid), localStream);
+        if (call) bindMediaCall(call, remoteUid);
+      } catch {}
+    }
+  }
+
+  function closeMediaWithPeer(remoteUid) {
+    const call = mediaConns[remoteUid];
+    if (call) {
+      delete mediaConns[remoteUid];
+      try {
+        call.close();
+      } catch {}
+    }
+    delete remoteStreams[remoteUid];
+    delete analyserMap[remoteUid];
+    const audioEl = $(`audio-${remoteUid}`);
+    if (audioEl) audioEl.remove();
+  }
+
   function setupDataConnection(conn, remoteUid) {
-    dataConns[remoteUid] = conn;
+    if (dataConns[remoteUid] && dataConns[remoteUid].open && dataConns[remoteUid] !== conn) {
+      const old = dataConns[remoteUid];
+      dataConns[remoteUid] = conn;
+      try {
+        old.close();
+      } catch {}
+    } else {
+      dataConns[remoteUid] = conn;
+    }
 
     conn.on("open", () => {
+      if (dataConns[remoteUid] !== conn) return;
+      connectingPeers.delete(remoteUid);
       onlinePeers.add(remoteUid);
       renderMembers();
-      conn.send({ type: "hello", inCall });
+      try {
+        conn.send({ type: "hello", inCall });
+        conn.send({ type: "sync_history", messages: loadMessages().slice(-50) });
+      } catch {}
     });
 
     conn.on("data", (data) => {
       if (!data || !data.type) return;
-      if (data.type === "hello") {
+      onlinePeers.add(remoteUid);
+
+      if (data.type === "hello" || data.type === "ping") {
         if (data.inCall) {
           inCallPeers.add(remoteUid);
-          if (!inCall) $("incomingCallBanner").classList.remove("hidden");
+          if (inCall) ensureCallWithPeer(remoteUid);
+        } else {
+          inCallPeers.delete(remoteUid);
+          closeMediaWithPeer(remoteUid);
         }
+        updateCallBanner();
         renderMembers();
+        if (inCall) renderCallParticipants();
+      } else if (data.type === "sync_history") {
+        mergeHistory(data.messages);
       } else if (data.type === "chat") {
         if (saveMessage(data.msg)) {
           appendMessageElement(data.msg);
@@ -488,42 +573,84 @@
       } else if (data.type === "call_state") {
         if (data.inCall) {
           inCallPeers.add(remoteUid);
-          if (!inCall) $("incomingCallBanner").classList.remove("hidden");
+          if (inCall) ensureCallWithPeer(remoteUid);
         } else {
           inCallPeers.delete(remoteUid);
-          if (inCallPeers.size === 0) $("incomingCallBanner").classList.add("hidden");
+          closeMediaWithPeer(remoteUid);
         }
+        updateCallBanner();
+        renderMembers();
+        if (inCall) renderCallParticipants();
+      } else if (data.type === "bye") {
+        onlinePeers.delete(remoteUid);
+        inCallPeers.delete(remoteUid);
+        closeMediaWithPeer(remoteUid);
+        if (dataConns[remoteUid] === conn) delete dataConns[remoteUid];
+        updateCallBanner();
         renderMembers();
         if (inCall) renderCallParticipants();
       }
     });
 
-    conn.on("close", () => {
+    const handleDisconnect = () => {
+      connectingPeers.delete(remoteUid);
+      if (dataConns[remoteUid] !== conn) return;
+      delete dataConns[remoteUid];
       onlinePeers.delete(remoteUid);
       inCallPeers.delete(remoteUid);
-      delete dataConns[remoteUid];
+      closeMediaWithPeer(remoteUid);
+      updateCallBanner();
       renderMembers();
       if (inCall) renderCallParticipants();
-    });
+    };
+
+    conn.on("close", handleDisconnect);
+    conn.on("error", handleDisconnect);
   }
 
   function connectToOtherPeers() {
-    if (!peer || peer.disconnected) return;
+    if (!peer || peer.destroyed || peer.disconnected) return;
     for (const u of window.APP_CONFIG.users) {
       if (u.id === currentUser.id) continue;
       if (dataConns[u.id] && dataConns[u.id].open) continue;
-      const conn = peer.connect(peerIdFor(u.id), { reliable: true });
-      setupDataConnection(conn, u.id);
+      if (connectingPeers.has(u.id)) continue;
+      if (currentUser.id > u.id && onlinePeers.has(u.id)) continue;
+
+      connectingPeers.add(u.id);
+      setTimeout(() => connectingPeers.delete(u.id), 6000);
+
+      try {
+        const conn = peer.connect(peerIdFor(u.id), { reliable: true });
+        setupDataConnection(conn, u.id);
+      } catch {
+        connectingPeers.delete(u.id);
+      }
     }
   }
 
   function initPeer() {
+    clearTimeout(peerRetryTimer);
+    clearInterval(heartbeatTimer);
+
+    if (peer && !peer.destroyed) {
+      try {
+        peer.destroy();
+      } catch {}
+    }
+
+    connState = "connecting";
+    $("connStatus").textContent = t(connState);
+
     const myPeerId = peerIdFor(currentUser.id);
     peer = new Peer(myPeerId, {
+      debug: 0,
       config: {
         iceServers: [
           { urls: "stun:stun.l.google.com:19302" },
-          { urls: "stun:stun1.l.google.com:19302" }
+          { urls: "stun:stun1.l.google.com:19302" },
+          { urls: "stun:stun2.l.google.com:19302" },
+          { urls: "stun:stun3.l.google.com:19302" },
+          { urls: "stun:stun4.l.google.com:19302" }
         ]
       }
     });
@@ -532,7 +659,11 @@
       connState = "online";
       $("connStatus").textContent = t(connState);
       connectToOtherPeers();
-      setInterval(connectToOtherPeers, 5000);
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = setInterval(() => {
+        broadcastData({ type: "ping", inCall });
+        connectToOtherPeers();
+      }, 4000);
     });
 
     peer.on("connection", (conn) => {
@@ -542,24 +673,39 @@
 
     peer.on("call", (call) => {
       const remoteUid = call.peer.replace(`${window.APP_CONFIG.roomPrefix}-`, "");
+      inCallPeers.add(remoteUid);
       if (inCall && localStream) {
         call.answer(localStream);
         bindMediaCall(call, remoteUid);
       } else {
-        inCallPeers.add(remoteUid);
-        $("incomingCallBanner").classList.remove("hidden");
+        updateCallBanner();
         renderMembers();
       }
     });
 
+    peer.on("disconnected", () => {
+      connState = "reconnecting";
+      $("connStatus").textContent = t(connState);
+      if (peer && !peer.destroyed) {
+        try {
+          peer.reconnect();
+        } catch {}
+      }
+    });
+
     peer.on("error", (err) => {
-      if (err && err.type === "peer-unavailable") return;
-      if (err && err.type === "unavailable-id") {
-        connState = "online";
-        $("connStatus").textContent = t(connState);
+      if (err && err.type === "peer-unavailable") {
+        const match = String(err.message || "").match(new RegExp(`${window.APP_CONFIG.roomPrefix}-([a-z0-9]+)`));
+        if (match && match[1]) connectingPeers.delete(match[1]);
         return;
       }
-      console.error("PeerJS error:", err);
+      if (err && err.type === "unavailable-id") {
+        connState = "reconnecting";
+        $("connStatus").textContent = t(connState);
+        clearTimeout(peerRetryTimer);
+        peerRetryTimer = setTimeout(() => initPeer(), 3000);
+        return;
+      }
       connState = "reconnecting";
       $("connStatus").textContent = t(connState);
     });
@@ -594,8 +740,18 @@
   }
 
   function bindMediaCall(call, remoteUid) {
-    mediaConns[remoteUid] = call;
+    if (mediaConns[remoteUid] && mediaConns[remoteUid] !== call) {
+      const old = mediaConns[remoteUid];
+      mediaConns[remoteUid] = call;
+      try {
+        old.close();
+      } catch {}
+    } else {
+      mediaConns[remoteUid] = call;
+    }
+
     call.on("stream", (stream) => {
+      if (mediaConns[remoteUid] !== call) return;
       remoteStreams[remoteUid] = stream;
       inCallPeers.add(remoteUid);
       renderMembers();
@@ -606,27 +762,33 @@
         audioEl = document.createElement("audio");
         audioEl.id = `audio-${remoteUid}`;
         audioEl.autoplay = true;
+        audioEl.playsInline = true;
         $("audioContainer").appendChild(audioEl);
       }
       audioEl.srcObject = stream;
+      audioEl.play().catch(() => {});
 
-      if (audioCtx && mixDest) {
+      if (audioCtx && mixDest && !mixedStreamIds.has(stream.id)) {
+        mixedStreamIds.add(stream.id);
         const remoteSrc = audioCtx.createMediaStreamSource(stream);
         remoteSrc.connect(mixDest);
       }
       attachAnalyser(remoteUid, stream);
     });
 
-    call.on("close", () => {
+    const handleCallEnd = () => {
+      if (mediaConns[remoteUid] !== call) return;
       delete mediaConns[remoteUid];
       delete remoteStreams[remoteUid];
       delete analyserMap[remoteUid];
       const audioEl = $(`audio-${remoteUid}`);
       if (audioEl) audioEl.remove();
-      inCallPeers.delete(remoteUid);
       renderMembers();
-      renderCallParticipants();
-    });
+      if (inCall) renderCallParticipants();
+    };
+
+    call.on("close", handleCallEnd);
+    call.on("error", handleCallEnd);
   }
 
   function startRecorder() {
@@ -687,9 +849,13 @@
 
     inCall = true;
     isMuted = false;
+    mixedStreamIds.clear();
     inCallPeers.add(currentUser.id);
 
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") {
+      await audioCtx.resume().catch(() => {});
+    }
     mixDest = audioCtx.createMediaStreamDestination();
     const localSrc = audioCtx.createMediaStreamSource(localStream);
     localSrc.connect(mixDest);
@@ -709,12 +875,8 @@
 
     broadcastData({ type: "call_state", inCall: true });
 
-    for (const u of window.APP_CONFIG.users) {
-      if (u.id === currentUser.id) continue;
-      if (onlinePeers.has(u.id)) {
-        const call = peer.call(peerIdFor(u.id), localStream);
-        if (call) bindMediaCall(call, u.id);
-      }
+    for (const uid of inCallPeers) {
+      if (uid !== currentUser.id) ensureCallWithPeer(uid);
     }
   }
 
@@ -724,18 +886,16 @@
     stopRecorder();
     cancelAnimationFrame(speakLoopId);
 
-    Object.values(mediaConns).forEach((c) => c.close());
-    mediaConns = {};
-    remoteStreams = {};
-    analyserMap = {};
+    Object.keys(mediaConns).forEach((uid) => closeMediaWithPeer(uid));
+    mixedStreamIds.clear();
     $("audioContainer").innerHTML = "";
 
     if (localStream) {
-      localStream.getTracks().forEach((t) => t.stop());
+      localStream.getTracks().forEach((tr) => tr.stop());
       localStream = null;
     }
     if (audioCtx) {
-      audioCtx.close();
+      audioCtx.close().catch(() => {});
       audioCtx = null;
       mixDest = null;
     }
@@ -746,6 +906,7 @@
     $("joinCallBtn").classList.remove("hidden");
     $("leaveCallBtn").classList.add("hidden");
     $("callStage").classList.add("hidden");
+    updateCallBanner();
     renderMembers();
   }
 
@@ -780,6 +941,17 @@
   }
 
   function setupEvents() {
+    window.addEventListener("beforeunload", () => {
+      try {
+        broadcastData({ type: "bye" });
+        if (peer && !peer.destroyed) peer.destroy();
+      } catch {}
+    });
+
+    window.addEventListener("storage", (e) => {
+      if (e.key === CHAT_KEY && currentUser) renderMessages();
+    });
+
     $("pickFaBtn").addEventListener("click", () => {
       applyLanguage("fa");
       proceedAfterLangPick();
@@ -811,6 +983,8 @@
 
     $("logoutBtn").addEventListener("click", () => {
       leaveCall();
+      broadcastData({ type: "bye" });
+      if (peer && !peer.destroyed) peer.destroy();
       localStorage.removeItem(SESSION_KEY);
       location.reload();
     });
@@ -920,4 +1094,3 @@
 
   boot();
 })();
-
